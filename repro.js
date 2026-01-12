@@ -25,24 +25,46 @@ function run(cmd, args, opts = {}) {
 }
 
 async function startBitcoind() {
-  // Launch regtest bitcoind with a temp datadir.
+  // Launch regtest bitcoind with a temp datadir and unique ports.
   const datadir = fs.mkdtempSync("/tmp/hedgehog-bitcoind-");
+  const baseP2P = 18444;
+  const baseRPC = 18443;
+  // Pick a free-ish offset based on time to avoid conflicts.
+  const offset = Math.floor(Date.now() / 1000) % 1000;
+  const p2pPort = baseP2P + offset;
+  const rpcPort = baseRPC + offset;
   const conf = path.join(datadir, "bitcoin.conf");
-  fs.writeFileSync(conf, "regtest=1\nfallbackfee=0.0002\n");
-  const bitcoind = spawn("bitcoind", ["-regtest", `-datadir=${datadir}`], { stdio: "ignore" });
-  // Wait for RPC ready
-  for (let i = 0; i < 30; i++) {
+  fs.writeFileSync(conf, `regtest=1\nfallbackfee=0.0002\nserver=1\nport=${p2pPort}\nrpcport=${rpcPort}\n`);
+  const bitcoindArgs = ["-regtest", `-datadir=${datadir}`, `-rpcport=${rpcPort}`, `-port=${p2pPort}`];
+  console.log("Starting bitcoind:", ["bitcoind", ...bitcoindArgs].join(" "));
+  const bitcoind = spawn("bitcoind", bitcoindArgs, { stdio: ["ignore", "pipe", "pipe"] });
+  bitcoind.stdout.on("data", d => process.stdout.write(`[bitcoind] ${d}`));
+  bitcoind.stderr.on("data", d => process.stderr.write(`[bitcoind] ${d}`));
+  // Wait for RPC ready (cookie-based auth).
+  const cookiePath = path.join(datadir, "regtest", ".cookie");
+  let cookieReady = false;
+  for (let i = 0; i < 100; i++) {
+    if (fs.existsSync(cookiePath)) break;
+    await new Promise(r => setTimeout(r, 200));
+    if (bitcoind.exitCode !== null) throw new Error("bitcoind exited early");
+  }
+  for (let i = 0; i < 100; i++) {
     try {
-      await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "getblockcount"]);
+      await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, `-rpcport=${rpcPort}`, "getblockcount"]);
+      cookieReady = true;
       break;
     } catch {
       await new Promise(r => setTimeout(r, 500));
+      if (bitcoind.exitCode !== null) throw new Error("bitcoind exited early");
     }
   }
-  await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "createwallet", "demo"]);
-  const addr = await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "-rpcwallet=demo", "getnewaddress"]);
-  await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "-rpcwallet=demo", "generatetoaddress", "101", addr]);
-  return { datadir, bitcoind };
+  if (!cookieReady) throw new Error("bitcoind RPC not ready");
+  const base = ["-regtest", `-datadir=${datadir}`, `-rpcport=${rpcPort}`];
+  console.log("bitcoin-cli base:", ["bitcoin-cli", ...base].join(" "));
+  await run("bitcoin-cli", [...base, "createwallet", "demo"]);
+  const addr = await run("bitcoin-cli", [...base, "-rpcwallet=demo", "getnewaddress"]);
+  await run("bitcoin-cli", [...base, "-rpcwallet=demo", "generatetoaddress", "101", addr]);
+  return { datadir, bitcoind, rpcPort, cliBase: base };
 }
 
 async function startServer() {
@@ -52,7 +74,7 @@ async function startServer() {
 }
 
 async function main() {
-  const { datadir, bitcoind } = await startBitcoind();
+  const { datadir, bitcoind, rpcPort, cliBase } = await startBitcoind();
   const server = await startServer();
 
   const browser = await puppeteer.launch({
@@ -61,9 +83,8 @@ async function main() {
     args: ["--no-sandbox"],
   });
 
-  const context = await browser.createIncognitoBrowserContext();
-  const alice = await context.newPage();
-  const bob = await context.newPage();
+  const alice = await browser.newPage();
+  const bob = await browser.newPage();
 
   // Capture console logs.
   const logsAlice = [];
@@ -81,6 +102,8 @@ async function main() {
   const alicePair = JSON.parse(pairLine);
 
   // Bob dialog handler: txid, vout, amount prompts.
+  const rpcBase = cliBase;
+
   bob.on("dialog", async dialog => {
     const msg = dialog.message();
     if (msg.includes("txid")) {
@@ -93,14 +116,19 @@ async function main() {
       }
       if (!addrLine) throw new Error("Bob funding address not logged");
       const fundAddr = addrLine.split("address:")[1].trim();
-      const txid = await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "-rpcwallet=demo", "sendtoaddress", fundAddr, "0.0001"]);
-      const mineAddr = await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "-rpcwallet=demo", "getnewaddress"]);
-      await run("bitcoin-cli", ["-regtest", `-datadir=${datadir}`, "-rpcwallet=demo", "generatetoaddress", "1", mineAddr]);
+      console.log("Funding Bob address via:", ["bitcoin-cli", ...rpcBase, "-rpcwallet=demo", "sendtoaddress", fundAddr, "0.0001"].join(" "));
+      const txid = await run("bitcoin-cli", [...rpcBase, "-rpcwallet=demo", "sendtoaddress", fundAddr, "0.0001"]);
+      const mineAddr = await run("bitcoin-cli", [...rpcBase, "-rpcwallet=demo", "getnewaddress"]);
+      await run("bitcoin-cli", [...rpcBase, "-rpcwallet=demo", "generatetoaddress", "1", mineAddr]);
       await dialog.accept(txid);
     } else if (msg.includes("vout")) {
       await dialog.accept("0");
     } else if (msg.includes("amount")) {
       await dialog.accept("10000");
+    } else if (msg.includes("Alice's pubkey and revocation hash")) {
+      await dialog.accept(JSON.stringify(alicePair));
+    } else if (msg.toLowerCase().includes("yay")) {
+      await dialog.accept();
     } else {
       throw new Error(`Unexpected dialog on Bob page: ${msg}`);
     }
@@ -128,7 +156,7 @@ async function main() {
     if (msg.includes("channel opening info")) {
       await dialog.accept();
     } else if (msg.includes("Enter the data your counterparty sent you")) {
-      await dialog.accept(window.getBobBlob ? await window.getBobBlob() : "");
+      await dialog.accept(lastBlobFromBob || "");
     } else {
       lastAlert = msg;
       await dialog.accept();
