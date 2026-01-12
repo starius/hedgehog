@@ -305,6 +305,23 @@ async function main() {
   });
   console.log("Captured Bob stale tx0", bobStaleTx0);
 
+  // Also capture Alice's view of that same state (may differ if witness ordering differs).
+  const aliceViewStaleTx0 = await alice.evaluate(txid => {
+    const st = Object.values(hedgehog.state)[0];
+    const tx0Hex = st.latest_force_close_txs[0];
+    const txidLocal = tapscript.Tx.util.getTxid(tapscript.Tx.decode(tx0Hex));
+    return { tx0Hex, txidLocal };
+  });
+  console.log("Alice view of stale tx0", aliceViewStaleTx0);
+  try {
+    const decA = await run("bitcoin-cli", [...rpcBase, "decoderawtransaction", aliceViewStaleTx0.tx0Hex]);
+    const decB = await run("bitcoin-cli", [...rpcBase, "decoderawtransaction", bobStaleTx0.tx0Hex]);
+    console.log("Decoded Alice-view stale tx0:", decA);
+    console.log("Decoded Bob stale tx0:", decB);
+  } catch (e) {
+    console.log("Failed to decode stale tx0 views:", e.message);
+  }
+
   // Bob sends back (state 3).
   const send2 = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 1000));
   console.log("send2", send2);
