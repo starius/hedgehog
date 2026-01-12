@@ -83,9 +83,43 @@ async function main() {
     const cliBase = started.cliBase;
     server = await startServer();
 
+    // Find a chromium binary automatically; prefer bundled puppeteer download, then env, then path search.
+    let executablePath = null;
+    if (process.env.PUPPETEER_EXECUTABLE_PATH) executablePath = process.env.PUPPETEER_EXECUTABLE_PATH;
+    if (!executablePath) {
+      const candidates = [
+        "chromium", // prefer Nix/dev-shell chromium on PATH
+        "chromium-browser",
+        process.env.CHROME,
+        "google-chrome",
+        "google-chrome-stable",
+      ].filter(Boolean);
+      for (const c of candidates) {
+        try {
+          const found = await run("which", [c]);
+          if (found) {
+            executablePath = found.trim();
+            break;
+          }
+        } catch (_e) {
+          continue;
+        }
+      }
+    }
+    if (!executablePath) {
+      try {
+        const puppeteerBundled = await import("puppeteer");
+        const bundledPath = puppeteerBundled.executablePath();
+        if (bundledPath && fs.existsSync(bundledPath)) executablePath = bundledPath;
+      } catch (_e) {
+        // ignore
+      }
+    }
+    if (!executablePath) throw new Error("Could not find a Chromium/Chrome executable. Set PUPPETEER_EXECUTABLE_PATH.");
+
     browser = await puppeteer.launch({
       headless: true,
-      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH,
+      executablePath,
       args: ["--no-sandbox"],
     });
 
@@ -235,6 +269,7 @@ async function main() {
   };
 
   await logState("post-open");
+  const chanId = await alice.evaluate(() => Object.keys(hedgehog.state)[0]);
 
   // Alice sends first payment to Bob (state 2).
   const send1 = await alice.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 6000));
@@ -242,6 +277,14 @@ async function main() {
   queueForBob.push(send1);
   await bob.evaluate(() => hedgehog.receive());
   await logState("after send1->bob receive");
+  // Capture Bob's stale tx0 (the one he could later broadcast) while he is richest.
+  const bobStaleTx0 = await bob.evaluate(() => {
+    const st = Object.values(hedgehog.state)[0];
+    const tx0Hex = st.latest_force_close_txs[0];
+    const txid = tapscript.Tx.util.getTxid(tapscript.Tx.decode(tx0Hex));
+    return { tx0Hex, txid };
+  });
+  console.log("Captured Bob stale tx0", bobStaleTx0);
 
   // Bob sends back (state 3).
   const send2 = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 1000));
@@ -250,35 +293,77 @@ async function main() {
   await alice.evaluate(() => hedgehog.receive());
   await logState("after send2->alice receive");
 
-  // Bob sends once more (state 4) -> should trigger full-rev bug on Alice receive.
-  const send3 = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 500));
-  console.log("send3", send3);
-  queueForAlice.push(send3);
-  try {
-    await alice.evaluate(() => hedgehog.receive());
-  } catch {
-    // receive returns undefined after alert, ignore
+  // Alternate sends until Alice builds a full_revocation_tx for the stale tx0.
+  let fullRevHex = null;
+  let lastSender = "bob";
+  for (let i = 0; i < 10 && !fullRevHex; i++) {
+    if (lastSender === "bob") {
+      const sendA = await alice.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 500));
+      console.log("send-next (alice)", sendA);
+      queueForBob.push(sendA);
+      await bob.evaluate(() => hedgehog.receive());
+      lastSender = "alice";
+      await logState(`after alice send ${i}`);
+    } else {
+      const sendB = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 500));
+      console.log("send-next (bob)", sendB);
+      queueForAlice.push(sendB);
+      try {
+        await alice.evaluate(() => hedgehog.receive());
+      } catch {
+        // ignore alert; continue
+      }
+      lastSender = "bob";
+      await logState(`after bob send ${i}`);
+      fullRevHex = await alice.evaluate((txid, cid) => {
+        const st = hedgehog.state[cid];
+        return st.txids_to_watch_for[txid] && st.txids_to_watch_for[txid].full_revocation_tx;
+      }, bobStaleTx0.txid, chanId);
+    }
   }
-  await logState("after send3->alice receive");
+
+  if (!fullRevHex) {
+    throw new Error("Did not obtain full_revocation_tx for stale tx0");
+  }
 
   const aliceRevLogs = await alice.evaluate(() => hedgehog.__fullRevLogs || []);
   const bobRevLogs = await bob.evaluate(() => hedgehog.__fullRevLogs || []);
   console.log("Alice full-rev logs:", aliceRevLogs);
   console.log("Bob full-rev logs:", bobRevLogs);
+  console.log("Alice alerts:", aliceAlerts);
+  console.log("Bob alerts:", bobAlerts);
 
-  const alertSeen = (lastAlert && lastAlert.includes("invalid full-rev data")) ||
-    (lastBobAlert && lastBobAlert.includes("invalid full-rev data"));
-  if (!alertSeen) {
-    console.log("Alice alerts:", aliceAlerts);
-    console.log("Bob alerts:", bobAlerts);
-    const aliceState = await alice.evaluate(() => hedgehog.state);
-    const bobState = await bob.evaluate(() => hedgehog.state);
-    console.log("Alice revocation hash lengths:", Object.values(aliceState).map(s => [s.alices_revocation_hashes.length, s.bobs_revocation_hashes.length]));
-    console.log("Bob revocation hash lengths:", Object.values(bobState).map(s => [s.alices_revocation_hashes.length, s.bobs_revocation_hashes.length]));
-    throw new Error("Expected full-revocation alert, got Alice:" + lastAlert + " Bob:" + lastBobAlert);
+  // Broadcast stale tx0 (Bob cheating) then attempt Alice's justice tx on regtest.
+  console.log("Broadcasting Bob's stale tx0", bobStaleTx0.txid);
+  let tx0Accepted = false;
+  try {
+    const broadcastTx0 = await run("bitcoin-cli", [...rpcBase, "sendrawtransaction", bobStaleTx0.tx0Hex]);
+    console.log("tx0 broadcast result:", broadcastTx0);
+    tx0Accepted = true;
+  } catch (e) {
+    console.log("tx0 REJECTED:", e.message);
+  }
+  try {
+    const decoded = await run("bitcoin-cli", [...rpcBase, "decoderawtransaction", bobStaleTx0.tx0Hex]);
+    console.log("Decoded stale tx0:", decoded);
+  } catch (e) {
+    console.log("Failed to decode stale tx0:", e.message);
+  }
+  let justiceResult = null;
+  if (tx0Accepted) {
+    const mineAddr = await run("bitcoin-cli", [...rpcBase, "-rpcwallet=demo", "getnewaddress"]);
+    await run("bitcoin-cli", [...rpcBase, "-rpcwallet=demo", "generatetoaddress", "1", mineAddr]);
+    try {
+      justiceResult = await run("bitcoin-cli", [...rpcBase, "sendrawtransaction", fullRevHex]);
+      console.log("Justice tx ACCEPTED:", justiceResult);
+    } catch (e) {
+      console.log("Justice tx REJECTED:", e.message);
+    }
+  } else {
+    console.log("Skipping justice broadcast because tx0 was rejected.");
   }
 
-  console.log("BUG REPRODUCED: third state rejected with alert:", lastAlert);
+  console.log("Done. Stale tx0", bobStaleTx0.txid, "justice tx result", justiceResult);
   } finally {
     if (browser) await browser.close();
     if (server) server.kill("SIGINT");
