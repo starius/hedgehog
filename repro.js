@@ -135,6 +135,25 @@ async function main() {
   await alice.goto("http://localhost:8000/index.html");
   await bob.goto("http://localhost:8000/index.html?bob=true");
 
+  const patchInternalKey = page => page.evaluate(() => {
+    const priv = "1".padEnd(64, "1"); // simple fixed valid privkey
+    const internalKey = nobleSecp256k1.getPublicKey(priv, true).substring(2);
+    hedgehog.__internalKey = internalKey;
+    const origGetPubKey = tapscript.Tap.getPubKey;
+    tapscript.Tap.getPubKey = (pubkey, opts) => {
+      if (pubkey === "ab".repeat(32)) return origGetPubKey(internalKey, opts);
+      return origGetPubKey(pubkey, opts);
+    };
+    hedgehog.makeAddress = (chan_id, scripts) => {
+      var tree = scripts.map(s => tapscript.Tap.encodeScript(s));
+      var [tpubkey] = tapscript.Tap.getPubKey(internalKey, { tree });
+      return tapscript.Address.p2tr.fromPubKey(tpubkey, hedgehog.network);
+    };
+  });
+
+  await patchInternalKey(alice);
+  await patchInternalKey(bob);
+
   // Instrument full-revocation checks to capture expected/provided hashes.
   const instrumentReceive = page => page.evaluate(() => {
     if (hedgehog.__instrumented) return;
