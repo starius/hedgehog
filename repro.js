@@ -377,17 +377,17 @@ async function main() {
   console.log("Broadcasting Bob's stale tx0", bobStaleTx0.txid);
   let tx0Accepted = false;
   try {
+    const res = await run("bitcoin-cli", [...rpcBase, "testmempoolaccept", JSON.stringify([bobStaleTx0.tx0Hex])]);
+    console.log("stale tx0 testmempoolaccept:", res);
+  } catch (e) {
+    console.log("stale tx0 testmempoolaccept failed:", e.message);
+  }
+  try {
     const broadcastTx0 = await run("bitcoin-cli", [...rpcBase, "sendrawtransaction", bobStaleTx0.tx0Hex]);
     console.log("tx0 broadcast result:", broadcastTx0);
     tx0Accepted = true;
   } catch (e) {
     console.log("tx0 REJECTED:", e.message);
-  }
-  try {
-    const res = await run("bitcoin-cli", [...rpcBase, "testmempoolaccept", JSON.stringify([bobStaleTx0.tx0Hex])]);
-    console.log("stale tx0 testmempoolaccept:", res);
-  } catch (e) {
-    console.log("stale tx0 testmempoolaccept failed:", e.message);
   }
   try {
     const decoded = await run("bitcoin-cli", [...rpcBase, "decoderawtransaction", bobStaleTx0.tx0Hex]);
