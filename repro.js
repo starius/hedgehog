@@ -74,14 +74,20 @@ async function startServer() {
 }
 
 async function main() {
-  const { datadir, bitcoind, rpcPort, cliBase } = await startBitcoind();
-  const server = await startServer();
+  let bitcoind, server, browser;
+  try {
+    const started = await startBitcoind();
+    bitcoind = started.bitcoind;
+    const datadir = started.datadir;
+    const rpcPort = started.rpcPort;
+    const cliBase = started.cliBase;
+    server = await startServer();
 
-  const browser = await puppeteer.launch({
-    headless: true,
-    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH,
-    args: ["--no-sandbox"],
-  });
+    browser = await puppeteer.launch({
+      headless: true,
+      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH,
+      args: ["--no-sandbox"],
+    });
 
   const alice = await browser.newPage();
   const bob = await browser.newPage();
@@ -95,14 +101,54 @@ async function main() {
   await alice.goto("http://localhost:8000/index.html");
   await bob.goto("http://localhost:8000/index.html?bob=true");
 
+  // Instrument full-revocation checks to capture expected/provided hashes.
+  const instrumentReceive = page => page.evaluate(() => {
+    if (hedgehog.__instrumented) return;
+    hedgehog.__instrumented = true;
+    const origReceive = hedgehog.receive;
+    hedgehog.receive = async data => {
+      const log = hedgehog.__fullRevLogs || [];
+      hedgehog.__fullRevLogs = log;
+      try {
+        // run original function but intercept full-revocation variables by monkey patching alert
+        let lastAlert = null;
+        const origAlert = window.alert;
+        window.alert = msg => { lastAlert = msg; throw new Error(msg); };
+        try {
+          const res = await origReceive(data);
+          window.alert = origAlert;
+          return res;
+        } catch (e) {
+          window.alert = origAlert;
+          if (lastAlert && lastAlert.includes("full-rev")) {
+            log.push({ alert: lastAlert });
+            return;
+          }
+          throw e;
+        }
+      } catch (e) {
+        log.push({ error: e.message || String(e) });
+        throw e;
+      }
+    };
+  });
+
+  await instrumentReceive(alice);
+  await instrumentReceive(bob);
+
   // Alice generates key/hash; grab it.
   await new Promise(r => setTimeout(r, 300));
   const pairLine = logsAlice.find(l => l.startsWith("["));
   if (!pairLine) throw new Error("Alice pubkey/hash not found");
   const alicePair = JSON.parse(pairLine);
 
-  // Bob dialog handler: txid, vout, amount prompts.
+  // Bob dialog handler: txid, vout, amount prompts and alerts.
   const rpcBase = cliBase;
+  let lastBobAlert = "";
+  const bobAlerts = [];
+
+  const queueForAlice = [];
+  const queueForBob = [];
 
   bob.on("dialog", async dialog => {
     const msg = dialog.message();
@@ -129,26 +175,19 @@ async function main() {
       await dialog.accept(JSON.stringify(alicePair));
     } else if (msg.toLowerCase().includes("yay")) {
       await dialog.accept();
+    } else if (msg.includes("Enter the data from your counterparty")) {
+      const next = queueForBob.shift();
+      await dialog.accept(JSON.stringify(next));
     } else {
-      throw new Error(`Unexpected dialog on Bob page: ${msg}`);
+      lastBobAlert = msg;
+      bobAlerts.push(msg);
+      await dialog.accept();
     }
-  });
-
-  // Override prompt on Alice page to supply blob when requested.
-  await alice.exposeFunction("getBobBlob", () => lastBlobFromBob);
-  await alice.evaluateOnNewDocument(() => {
-    const origPrompt = window.prompt;
-    window.prompt = function (msg) {
-      if (msg.includes("Enter the data your counterparty sent you")) {
-        // get blob via injected function
-        return window.getBobBlob();
-      }
-      return origPrompt(msg);
-    };
   });
 
   let lastBlobFromBob = null;
   let lastAlert = "";
+  const aliceAlerts = [];
 
   // Alice dialog handler for confirm and alerts.
   alice.on("dialog", async dialog => {
@@ -157,8 +196,12 @@ async function main() {
       await dialog.accept();
     } else if (msg.includes("Enter the data your counterparty sent you")) {
       await dialog.accept(lastBlobFromBob || "");
+    } else if (msg.includes("Enter the data from your counterparty")) {
+      const next = queueForAlice.shift();
+      await dialog.accept(JSON.stringify(next));
     } else {
       lastAlert = msg;
+      aliceAlerts.push(msg);
       await dialog.accept();
     }
   });
@@ -179,27 +222,68 @@ async function main() {
   // Alice accepts channel.
   await alice.evaluate(() => hedgehog.openChannel(false));
 
-  // Bob sends first payment (creates state 2).
-  const send1 = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 2000));
-  const recv1 = alice.evaluate(data => hedgehog.receive(data), send1);
-  await recv1;
+  const logState = async label => {
+    const a = await alice.evaluate(() => {
+      const [chanId, st] = Object.entries(hedgehog.state)[0];
+      return { chanId, balances: st.balances, aliceHashes: st.alices_revocation_hashes.length, bobHashes: st.bobs_revocation_hashes.length, iWasLast: st.i_was_last_to_send };
+    });
+    const b = await bob.evaluate(() => {
+      const [chanId, st] = Object.entries(hedgehog.state)[0];
+      return { chanId, balances: st.balances, aliceHashes: st.alices_revocation_hashes.length, bobHashes: st.bobs_revocation_hashes.length, iWasLast: st.i_was_last_to_send };
+    });
+    console.log(label, { alice: a, bob: b });
+  };
 
-  // Alice sends back (state 3 attempt, should fail on full revocation).
-  const send2 = await alice.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 1000));
+  await logState("post-open");
+
+  // Alice sends first payment to Bob (state 2).
+  const send1 = await alice.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 6000));
+  console.log("send1", send1);
+  queueForBob.push(send1);
+  await bob.evaluate(() => hedgehog.receive());
+  await logState("after send1->bob receive");
+
+  // Bob sends back (state 3).
+  const send2 = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 1000));
+  console.log("send2", send2);
+  queueForAlice.push(send2);
+  await alice.evaluate(() => hedgehog.receive());
+  await logState("after send2->alice receive");
+
+  // Bob sends once more (state 4) -> should trigger full-rev bug on Alice receive.
+  const send3 = await bob.evaluate(() => hedgehog.send(Object.keys(hedgehog.state)[0], 500));
+  console.log("send3", send3);
+  queueForAlice.push(send3);
   try {
-    await bob.evaluate(data => hedgehog.receive(data), send2);
+    await alice.evaluate(() => hedgehog.receive());
   } catch {
     // receive returns undefined after alert, ignore
   }
+  await logState("after send3->alice receive");
 
-  if (!lastAlert.includes("invalid full-rev data")) {
-    throw new Error("Expected full-revocation alert, got: " + lastAlert);
+  const aliceRevLogs = await alice.evaluate(() => hedgehog.__fullRevLogs || []);
+  const bobRevLogs = await bob.evaluate(() => hedgehog.__fullRevLogs || []);
+  console.log("Alice full-rev logs:", aliceRevLogs);
+  console.log("Bob full-rev logs:", bobRevLogs);
+
+  const alertSeen = (lastAlert && lastAlert.includes("invalid full-rev data")) ||
+    (lastBobAlert && lastBobAlert.includes("invalid full-rev data"));
+  if (!alertSeen) {
+    console.log("Alice alerts:", aliceAlerts);
+    console.log("Bob alerts:", bobAlerts);
+    const aliceState = await alice.evaluate(() => hedgehog.state);
+    const bobState = await bob.evaluate(() => hedgehog.state);
+    console.log("Alice revocation hash lengths:", Object.values(aliceState).map(s => [s.alices_revocation_hashes.length, s.bobs_revocation_hashes.length]));
+    console.log("Bob revocation hash lengths:", Object.values(bobState).map(s => [s.alices_revocation_hashes.length, s.bobs_revocation_hashes.length]));
+    throw new Error("Expected full-revocation alert, got Alice:" + lastAlert + " Bob:" + lastBobAlert);
   }
 
   console.log("BUG REPRODUCED: third state rejected with alert:", lastAlert);
-  await browser.close();
-  server.kill("SIGINT");
-  bitcoind.kill("SIGINT");
+  } finally {
+    if (browser) await browser.close();
+    if (server) server.kill("SIGINT");
+    if (bitcoind) bitcoind.kill("SIGINT");
+  }
 }
 
 main().catch(err => {
