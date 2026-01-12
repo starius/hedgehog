@@ -352,6 +352,27 @@ async function main() {
   console.log("Alice alerts:", aliceAlerts);
   console.log("Bob alerts:", bobAlerts);
 
+  // Inspect the latest (non-stale) force-close tx to ensure it is valid.
+  const latestTx = await bob.evaluate(() => {
+    const st = Object.values(hedgehog.state)[0];
+    const tx0Hex = st.latest_force_close_txs[0];
+    const txid = tapscript.Tx.util.getTxid(tapscript.Tx.decode(tx0Hex));
+    return { tx0Hex, txid };
+  });
+  console.log("Latest force-close tx0", latestTx.txid);
+  try {
+    const res = await run("bitcoin-cli", [...rpcBase, "testmempoolaccept", JSON.stringify([latestTx.tx0Hex])]);
+    console.log("latest tx0 testmempoolaccept:", res);
+  } catch (e) {
+    console.log("latest tx0 testmempoolaccept failed:", e.message);
+  }
+  try {
+    const decoded = await run("bitcoin-cli", [...rpcBase, "decoderawtransaction", latestTx.tx0Hex]);
+    console.log("Decoded latest tx0:", decoded);
+  } catch (e) {
+    console.log("Failed to decode latest tx0:", e.message);
+  }
+
   // Broadcast stale tx0 (Bob cheating) then attempt Alice's justice tx on regtest.
   console.log("Broadcasting Bob's stale tx0", bobStaleTx0.txid);
   let tx0Accepted = false;
@@ -361,6 +382,12 @@ async function main() {
     tx0Accepted = true;
   } catch (e) {
     console.log("tx0 REJECTED:", e.message);
+  }
+  try {
+    const res = await run("bitcoin-cli", [...rpcBase, "testmempoolaccept", JSON.stringify([bobStaleTx0.tx0Hex])]);
+    console.log("stale tx0 testmempoolaccept:", res);
+  } catch (e) {
+    console.log("stale tx0 testmempoolaccept failed:", e.message);
   }
   try {
     const decoded = await run("bitcoin-cli", [...rpcBase, "decoderawtransaction", bobStaleTx0.tx0Hex]);
