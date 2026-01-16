@@ -1,7 +1,7 @@
 # Hedgehogo Plan
 
 ## Hedgehog mechanics (JS reference)
-- Two-step state: `tx0` moves the funding output to a revocable connector taproot tree; `tx1` (after CSV) spends connector + funding to new balances.
+- Two-step state: `tx0` moves the funding output to a revocable connector taproot tree; `tx1` (after CSV) spends the connector to new balances. Each party builds its own connector address/tweaks, so their `tx0` hex/txids differ even for the same state.
 - Revocation: each state adds new hash/preimage per party; conditional revocation lets the counterparty override the immediately previous state; full revocation (preimage) invalidates the state before that.
 - Safety knobs: CSVs intended to be 2016 (currently 5/10 in demo); timeout path 4032; fixed fee placeholders (500 sats) and dust connector.
 - Force close: broadcast `tx0`, wait CSV, broadcast `tx1`; watch older connector txids to publish revocation/penalty txs.
@@ -10,7 +10,7 @@
 ### Tx lifecycle (concrete walkthrough)
 - Funding: on-chain P2TR whose only leaf is a 2-of-2 tapscript `[A CHECKSIG B CHECKSIGADD 2 EQUAL]`. Both parties hold funding outpoint `(funding_txid, vout, value)`.
 - State N artifacts (never broadcast until close):
-  - `tx0_N`: spends the funding outpoint to a revocable connector address with value `value - fee0` (demo hardcodes `fee0 = 500`). The connector is a taproot tree with three leaves:
+  - `tx0_N`: spends the funding outpoint to a revocable connector address with value `value - fee0` (demo hardcodes `fee0 = 500`). Each side derives its own connector taproot key; Bob’s and Alice’s `tx0_N` are not identical. The connector tree has three leaves:
     1) 2-of-2 spend: `[A CHECKSIG B CHECKSIGADD 2 EQUAL]` (lets both co-sign `tx1_N`).
     2) Hash revocation: `[RIPEMD160 rev_hash_N EQUALVERIFY counterparty CHECKSIG]` (lets counterparty take funds immediately if they know the preimage).
     3) Timelocked self-spend: `[CSV timeout_self DROP self CHECKSIG]` (lets the last sender recover after timeout_self, planned 4032).
